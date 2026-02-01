@@ -23,6 +23,9 @@ export interface StatusCronJob {
   target: string
   agent: string
   error?: string
+  enabled: boolean
+  payload_kind?: string
+  payload_text?: string
 }
 
 export interface CronError {
@@ -190,7 +193,7 @@ export function readCronJobs(): StatusCronJob[] {
         id: string
         name: string
         enabled?: boolean
-        schedule?: { kind?: string; expr?: string }
+        schedule?: { kind?: string; expr?: string; everyMs?: number }
         sessionTarget?: string
         state?: {
           nextRunAtMs?: number
@@ -198,24 +201,38 @@ export function readCronJobs(): StatusCronJob[] {
           lastStatus?: string
           lastError?: string
         }
-        payload?: { kind?: string }
+        payload?: { kind?: string; text?: string; message?: string }
       }>
     }
 
     const now = Date.now()
     return (raw.jobs ?? [])
-      .filter(j => j.enabled !== false)
-      .map(job => ({
-        id: job.id,
-        name: job.name,
-        schedule: job.schedule?.kind === "cron" ? `cron ${job.schedule.expr ?? ""}` : (job.schedule?.kind ?? "unknown"),
-        next_run: job.state?.nextRunAtMs ? formatRelativeTime(job.state.nextRunAtMs, now) : "-",
-        last_run: job.state?.lastRunAtMs ? formatRelativeTime(job.state.lastRunAtMs, now) : "-",
-        status: job.state?.lastStatus ?? "idle",
-        target: job.sessionTarget ?? "unknown",
-        agent: "default",
-        error: job.state?.lastError,
-      }))
+      .map(job => {
+        let schedule = "unknown"
+        if (job.schedule?.kind === "cron") {
+          schedule = job.schedule.expr ?? "cron"
+        } else if (job.schedule?.kind === "every" && job.schedule.everyMs) {
+          const mins = Math.round(job.schedule.everyMs / 60000)
+          schedule = mins >= 60 ? `every ${Math.round(mins / 60)}h` : `every ${mins}m`
+        } else if (job.schedule?.kind) {
+          schedule = job.schedule.kind
+        }
+
+        return {
+          id: job.id,
+          name: job.name,
+          schedule,
+          next_run: job.state?.nextRunAtMs ? formatRelativeTime(job.state.nextRunAtMs, now) : "-",
+          last_run: job.state?.lastRunAtMs ? formatRelativeTime(job.state.lastRunAtMs, now) : "-",
+          status: job.state?.lastStatus ?? "idle",
+          target: job.sessionTarget ?? "unknown",
+          agent: "default",
+          error: job.state?.lastError,
+          enabled: job.enabled !== false,
+          payload_kind: job.payload?.kind,
+          payload_text: job.payload?.text ?? job.payload?.message,
+        }
+      })
   } catch {
     return []
   }
