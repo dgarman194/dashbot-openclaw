@@ -3,6 +3,8 @@ import { DashbotConnection } from "./connection.js"
 import { createOutbound, type CardPayload } from "./outbound.js"
 import { getDashbotRuntime } from "./runtime.js"
 import { StatusReporter } from "./status-reporter.js"
+import { VoiceServer } from "./voice-server.js"
+import type { VoiceSession, VoiceTranscript, VoiceResponse } from "./voice-types.js"
 
 const DEFAULT_ACCOUNT_ID = "default"
 
@@ -209,6 +211,56 @@ export const dashbotPlugin = {
 
       log.info?.(`[${account.accountId}] connecting to ${account.url}`)
 
+      // ── Voice server (optional) ─────────────────────────────────────
+      const channelCfg = (cfg.channels as Record<string, unknown>)?.dashbot as Record<string, unknown> | undefined
+      const voiceCfg = channelCfg?.voice as Record<string, unknown> | undefined
+      let voiceServer: VoiceServer | null = null
+
+      if (voiceCfg?.enabled !== false && voiceCfg?.port) {
+        const voicePort = Number(voiceCfg.port) || 3100
+        const voiceToken = String(voiceCfg.token ?? account.token)
+
+        voiceServer = new VoiceServer({
+          port: voicePort,
+          token: voiceToken,
+          log,
+          onSessionStart: (session: VoiceSession) => {
+            log.info?.(`[${account.accountId}] Voice session started: ${session.phone}`)
+            // Dispatch a session-start event to the agent
+            dispatchVoiceToAgent({
+              content: `[Voice Call Started] Phone: ${session.phone}${session.caller_name ? ` (${session.caller_name})` : ""} | Session: ${session.id} | Whitelisted: ${session.whitelisted}`,
+              sessionKey: `voice:${session.id}`,
+              senderId: `voice:${session.phone}`,
+              cfg,
+              log,
+              accountId: account.accountId,
+              voiceServer,
+              voiceSessionId: session.id,
+            })
+          },
+          onTranscript: (session: VoiceSession, transcript: VoiceTranscript) => {
+            if (transcript.role !== "user") return // Only dispatch user speech to the agent
+            log.info?.(`[${account.accountId}] Voice transcript [${session.phone}]: ${transcript.text.slice(0, 80)}`)
+            dispatchVoiceToAgent({
+              content: transcript.text,
+              sessionKey: `voice:${session.id}`,
+              senderId: `voice:${session.phone}`,
+              cfg,
+              log,
+              accountId: account.accountId,
+              voiceServer,
+              voiceSessionId: session.id,
+            })
+          },
+          onSessionEnd: (sessionId: string) => {
+            log.info?.(`[${account.accountId}] Voice session ended: ${sessionId}`)
+          },
+        })
+
+        await voiceServer.start()
+        log.info?.(`[${account.accountId}] Voice server started on port ${voicePort}`)
+      }
+
       // Create status reporter (will start on-demand when requested)
       const statusReporter = new StatusReporter(log, 15000)
 
@@ -256,6 +308,7 @@ export const dashbotPlugin = {
         abortSignal.addEventListener("abort", () => {
           log.info?.(`[${account.accountId}] disconnecting`)
           statusReporter.stop()
+          voiceServer?.stop()
           connection.disconnect()
           resolve()
         })
@@ -338,4 +391,95 @@ function dispatchToDashbot({ content, connection, dashbotConfig, cfg, log, accou
   }).catch((err: unknown) => {
     log.error?.(`[${accountId}] dispatch failed: ${String(err)}`)
   })
+}
+
+function dispatchVoiceToAgent({ content, sessionKey, senderId, cfg, log, accountId, voiceServer, voiceSessionId }: {
+  content: string
+  sessionKey: string
+  senderId: string
+  cfg: Record<string, unknown>
+  log: GatewayContext["log"]
+  accountId: string
+  voiceServer: VoiceServer | null
+  voiceSessionId: string
+}) {
+  const runtime = getDashbotRuntime()
+  const dispatch = runtime.channel?.reply?.dispatchReplyWithBufferedBlockDispatcher
+
+  if (!dispatch) {
+    log.warn?.(`[${accountId}] runtime dispatch not available for voice`)
+    return
+  }
+
+  const ctx = runtime.channel.reply.finalizeInboundContext({
+    Body: content,
+    From: senderId,
+    To: `dashbot:${accountId}`,
+    SessionKey: sessionKey,
+    AccountId: accountId,
+    ChatType: "direct",
+    Provider: "dashbot",
+    Surface: "voice",
+    MessageSid: `voice-${Date.now()}`,
+    CommandAuthorized: true,
+    OriginatingChannel: "dashbot",
+    OriginatingTo: `dashbot:${accountId}`,
+  })
+
+  dispatch({
+    ctx,
+    cfg,
+    dispatcherOptions: {
+      deliver: async (payload: { text?: string }) => {
+        const text = payload.text ?? ""
+        if (!text) return
+
+        log.info?.(`[${accountId}] voice response: ${text.slice(0, 120)}`)
+
+        // Parse response for inject/action markers, or treat as inject by default
+        const response: VoiceResponse = parseVoiceResponse(text)
+        voiceServer?.queueResponse(voiceSessionId, response)
+      },
+      onError: (err: unknown) => {
+        log.error?.(`[${accountId}] voice dispatch error: ${String(err)}`)
+      },
+    },
+  }).catch((err: unknown) => {
+    log.error?.(`[${accountId}] voice dispatch failed: ${String(err)}`)
+  })
+}
+
+/**
+ * Parse agent response text into a VoiceResponse.
+ *
+ * Supports markers:
+ *   <!--VOICE_ACTION:{"action":"sms_sent","details":"..."}-->
+ *   <!--VOICE_INJECT:text to speak-->
+ *
+ * Default: treat entire text as inject (text for Grok to speak).
+ */
+function parseVoiceResponse(text: string): VoiceResponse {
+  const actionMatch = text.match(/<!--VOICE_ACTION:([\s\S]*?)-->/)
+  if (actionMatch) {
+    try {
+      const actionData = JSON.parse(actionMatch[1]) as { action: string; details?: string; metadata?: Record<string, unknown> }
+      const cleanText = text.replace(/<!--VOICE_ACTION:[\s\S]*?-->/, "").trim()
+      return {
+        type: "action",
+        text: cleanText || undefined,
+        action: actionData.action,
+        metadata: { details: actionData.details, ...actionData.metadata },
+      }
+    } catch {
+      // Fall through to default
+    }
+  }
+
+  const injectMatch = text.match(/<!--VOICE_INJECT:([\s\S]*?)-->/)
+  if (injectMatch) {
+    return { type: "inject", text: injectMatch[1].trim() }
+  }
+
+  // Default: entire response is text to inject
+  return { type: "inject", text }
 }
