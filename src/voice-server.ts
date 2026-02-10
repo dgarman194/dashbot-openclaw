@@ -68,7 +68,8 @@ export class VoiceServer {
     const queue = this.responseQueues.get(sessionId) ?? []
     queue.push(response)
     this.responseQueues.set(sessionId, queue)
-    this.deps.log.info(`[voice-server] Queued response for session ${sessionId}: ${response.type}`)
+    const preview = response.text && response.text.length > 50 ? `${response.text.slice(0, 50)}...` : response.text ?? ""
+    this.deps.log.info(`[voice-server] ⬆ Queued response: session=${sessionId} type=${response.type} text="${preview}"`)
   }
 
   getSession(sessionId: string): VoiceSession | undefined {
@@ -128,7 +129,7 @@ export class VoiceServer {
   }
 
   private async handleTranscript(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const body = await this.readBody(req) as unknown as VoiceTranscriptRequest
+    const body = await this.readBody(req) as unknown as VoiceTranscriptRequest & { request_id?: string }
 
     if (!body.session_id || !body.text) {
       this.sendJson(res, 400, { ok: false, error: "session_id and text required" })
@@ -141,6 +142,10 @@ export class VoiceServer {
       return
     }
 
+    const requestId = body.request_id ?? `${body.session_id}-${Date.now()}-unknown`
+    const preview = body.text.length > 50 ? `${body.text.slice(0, 50)}...` : body.text
+    this.deps.log.debug(`[voice-server] ← Transcript: session=${body.session_id} role=${body.role ?? "user"} request_id=${requestId} text="${preview}"`)
+
     const transcript: VoiceTranscript = {
       session_id: body.session_id,
       role: body.role ?? "user",
@@ -151,12 +156,14 @@ export class VoiceServer {
     session.transcript_count++
     session.last_activity = Date.now()
 
+    this.deps.log.debug(`[voice-server] ⚡ Dispatching to agent: session=${body.session_id} request_id=${requestId}`)
     this.deps.onTranscript(session, transcript)
 
     // Return any pending responses
     const pending = this.responseQueues.get(body.session_id) ?? []
     this.responseQueues.set(body.session_id, [])
 
+    this.deps.log.debug(`[voice-server] → Response: session=${body.session_id} request_id=${requestId} ok=true pending=${pending.length}`)
     this.sendJson(res, 200, { ok: true, responses: pending })
   }
 
