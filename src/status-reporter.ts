@@ -435,12 +435,34 @@ export function gatherStatusData(): StatusData {
   }
 }
 
+interface SessionState {
+  kind: string
+  model: string
+  totalTokens: number
+  updatedAt: number
+  lastRunAtMs?: number // for cron jobs
+}
+
+interface AgentEventPayload {
+  event_type: string
+  agent_label: string | null
+  session_key: string | null
+  model: string | null
+  description: string | null
+  metadata: Record<string, unknown> | null
+}
+
 export class StatusReporter {
   private log: Logger
   private timer: ReturnType<typeof setInterval> | null = null
   private intervalMs: number
   private sendCallback: ((data: StatusData) => void) | null = null
+  private eventCallback: ((event: AgentEventPayload) => Promise<void>) | null = null
   private active = false
+  
+  // Track session state between polls
+  private previousSessions = new Map<string, SessionState>()
+  private stableTokenCounts = new Map<string, number>() // Track consecutive polls with same token count
 
   constructor(log: Logger, intervalMs = 15000) {
     this.log = log
@@ -448,7 +470,7 @@ export class StatusReporter {
   }
 
   /** Start on-demand reporting (when status page viewers are active) */
-  start(sendCallback: (data: StatusData) => void): void {
+  start(sendCallback: (data: StatusData) => void, eventCallback?: (event: AgentEventPayload) => Promise<void>): void {
     if (this.active) {
       this.log.warn?.("[status-reporter] Already active")
       return
@@ -456,6 +478,7 @@ export class StatusReporter {
 
     this.log.info?.("[status-reporter] Starting on-demand status reporting")
     this.sendCallback = sendCallback
+    this.eventCallback = eventCallback ?? null
     this.active = true
     
     void this.report()
@@ -468,12 +491,184 @@ export class StatusReporter {
       this.timer = null
     }
     this.sendCallback = null
+    this.eventCallback = null
     this.active = false
+    this.previousSessions.clear()
+    this.stableTokenCounts.clear()
     this.log.info?.("[status-reporter] Stopped")
   }
 
   isActive(): boolean {
     return this.active
+  }
+
+  private parseSessionLabel(sessionKey: string): string {
+    // Extract a human-readable label from session key
+    // e.g., "agent:main:subagent:abc-123" -> "subagent:abc-123"
+    const parts = sessionKey.split(":")
+    if (parts.includes("subagent") && parts.length >= 4) {
+      return `subagent:${parts[parts.length - 1].substring(0, 8)}`
+    }
+    if (parts.includes("cron") && parts.length >= 4) {
+      return `cron:${parts[parts.length - 1]}`
+    }
+    return sessionKey
+  }
+
+  private async postEvent(event: AgentEventPayload): Promise<void> {
+    if (this.eventCallback) {
+      try {
+        await this.eventCallback(event)
+      } catch (err) {
+        this.log.error?.(`[status-reporter] Failed to post event: ${String(err)}`)
+      }
+    }
+  }
+
+  private async detectSessionChanges(currentSessions: Record<string, SessionState>, cronJobs: StatusCronJob[]): Promise<void> {
+    const currentKeys = new Set(Object.keys(currentSessions))
+    const previousKeys = new Set(this.previousSessions.keys())
+
+    // Detect new sessions (spawned)
+    for (const key of currentKeys) {
+      if (!previousKeys.has(key)) {
+        const session = currentSessions[key]
+        
+        // Only track subagent and cron sessions
+        if (session.kind === "subagent" || session.kind === "cron") {
+          const label = this.parseSessionLabel(key)
+          const description = session.kind === "subagent" 
+            ? "Subagent spawned"
+            : "Cron job started"
+
+          this.log.info?.(`[status-reporter] Detected new ${session.kind} session: ${label}`)
+          
+          await this.postEvent({
+            event_type: "spawned",
+            agent_label: label,
+            session_key: key,
+            model: session.model,
+            description,
+            metadata: {
+              kind: session.kind,
+              totalTokens: session.totalTokens,
+              spawned_at: session.updatedAt,
+            },
+          })
+        }
+      }
+    }
+
+    // Detect completed sessions (disappeared or tokens stopped growing)
+    for (const [key, prevState] of this.previousSessions) {
+      if (!currentKeys.has(key)) {
+        // Session disappeared - completed
+        if (prevState.kind === "subagent" || prevState.kind === "cron") {
+          const label = this.parseSessionLabel(key)
+          const description = prevState.kind === "subagent"
+            ? "Subagent completed"
+            : "Cron job completed"
+
+          this.log.info?.(`[status-reporter] Detected completed ${prevState.kind} session: ${label}`)
+
+          await this.postEvent({
+            event_type: "completed",
+            agent_label: label,
+            session_key: key,
+            model: prevState.model,
+            description,
+            metadata: {
+              kind: prevState.kind,
+              totalTokens: prevState.totalTokens,
+              completed_at: Date.now(),
+            },
+          })
+
+          this.stableTokenCounts.delete(key)
+        }
+      } else {
+        // Session still exists - check if tokens stopped growing
+        const currentState = currentSessions[key]
+        
+        if (prevState.kind === "subagent" || prevState.kind === "cron") {
+          if (currentState.totalTokens === prevState.totalTokens && currentState.totalTokens > 0) {
+            const stableCount = (this.stableTokenCounts.get(key) ?? 0) + 1
+            this.stableTokenCounts.set(key, stableCount)
+
+            // If tokens haven't grown for 2+ consecutive polls, mark as completed
+            if (stableCount >= 2) {
+              const label = this.parseSessionLabel(key)
+              const description = prevState.kind === "subagent"
+                ? "Subagent completed (tokens stable)"
+                : "Cron job completed (tokens stable)"
+
+              this.log.info?.(`[status-reporter] Detected completed ${prevState.kind} session (stable tokens): ${label}`)
+
+              await this.postEvent({
+                event_type: "completed",
+                agent_label: label,
+                session_key: key,
+                model: currentState.model,
+                description,
+                metadata: {
+                  kind: currentState.kind,
+                  totalTokens: currentState.totalTokens,
+                  completed_at: Date.now(),
+                  reason: "tokens_stable",
+                },
+              })
+
+              // Don't send duplicate completion events
+              this.stableTokenCounts.set(key, -999)
+            }
+          } else {
+            // Tokens changed - reset stable count
+            this.stableTokenCounts.set(key, 0)
+          }
+        }
+      }
+    }
+
+    // Detect cron job runs (lastRunAtMs changed)
+    const cronJobsMap = new Map(cronJobs.map(job => [job.id, job]))
+    
+    for (const [jobId, job] of cronJobsMap) {
+      // Check if this cron has an associated session
+      const sessionKey = Object.keys(currentSessions).find(k => k.includes(`cron:${jobId}`))
+      
+      if (sessionKey) {
+        const session = currentSessions[sessionKey]
+        const prevSession = this.previousSessions.get(sessionKey)
+        
+        // New cron run detected (lastRunAtMs changed)
+        if (prevSession && session.lastRunAtMs && session.lastRunAtMs !== prevSession.lastRunAtMs) {
+          const label = `cron:${job.name}`
+          
+          this.log.info?.(`[status-reporter] Detected cron run: ${label}`)
+          
+          await this.postEvent({
+            event_type: "spawned",
+            agent_label: label,
+            session_key: sessionKey,
+            model: session.model,
+            description: "Cron job triggered",
+            metadata: {
+              kind: "cron",
+              job_id: jobId,
+              job_name: job.name,
+              schedule: job.schedule,
+              lastRunAtMs: session.lastRunAtMs,
+            },
+          })
+        }
+      }
+    }
+
+    // Update previous sessions map
+    this.previousSessions.clear()
+    for (const [key, state] of Object.entries(currentSessions)) {
+      this.previousSessions.set(key, state)
+    }
   }
 
   async report(): Promise<void> {
@@ -482,6 +677,45 @@ export class StatusReporter {
     try {
       const data = gatherStatusData()
       this.sendCallback(data)
+
+      // Track session changes for event generation
+      if (this.eventCallback && existsSync(SESSIONS_PATH)) {
+        const raw = JSON.parse(readFileSync(SESSIONS_PATH, "utf-8")) as Record<string, {
+          sessionId?: string
+          updatedAt?: number
+          model?: string
+          contextTokens?: number
+          totalTokens?: number
+        }>
+
+        const currentSessions: Record<string, SessionState> = {}
+        
+        for (const [key, session] of Object.entries(raw)) {
+          const kind = key.includes("cron:") ? "cron" : key.includes("subagent:") ? "subagent" : "direct"
+          
+          currentSessions[key] = {
+            kind,
+            model: session.model ?? "unknown",
+            totalTokens: session.totalTokens ?? 0,
+            updatedAt: session.updatedAt ?? Date.now(),
+          }
+        }
+
+        // Merge in cron job lastRunAtMs data
+        const cronJobs = data.tasks.cron_jobs
+        const cronJobsData = existsSync(CRON_PATH) 
+          ? JSON.parse(readFileSync(CRON_PATH, "utf-8")) as { jobs: Array<{ id: string; state?: { lastRunAtMs?: number } }> }
+          : { jobs: [] }
+
+        for (const job of cronJobsData.jobs ?? []) {
+          const sessionKey = Object.keys(currentSessions).find(k => k.includes(`cron:${job.id}`))
+          if (sessionKey && job.state?.lastRunAtMs) {
+            currentSessions[sessionKey].lastRunAtMs = job.state.lastRunAtMs
+          }
+        }
+
+        await this.detectSessionChanges(currentSessions, cronJobs)
+      }
     } catch (err) {
       this.log.error?.(`[status-reporter] Failed to gather/send status: ${String(err)}`)
     }

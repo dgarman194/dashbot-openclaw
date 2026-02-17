@@ -222,11 +222,37 @@ export const dashbotPlugin = {
         else if (data.type === "status_requested") {
           log.info?.(`[${account.accountId}] Status requested - starting periodic status updates`)
           if (!statusReporter.isActive()) {
-            statusReporter.start((statusData) => {
-              if (connection.isConnected()) {
-                connection.sendStatus(statusData)
+            statusReporter.start(
+              // Status callback
+              (statusData) => {
+                if (connection.isConnected()) {
+                  connection.sendStatus(statusData)
+                }
+              },
+              // Event callback
+              async (event) => {
+                try {
+                  const url = `${dashbotConfig.url.replace(/\/$/, "")}/api/agent/events`
+                  const response = await fetch(url, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      "Authorization": `Bearer ${dashbotConfig.token}`,
+                    },
+                    body: JSON.stringify(event),
+                  })
+                  
+                  if (!response.ok) {
+                    const text = await response.text()
+                    log.error?.(`[${account.accountId}] Failed to post event: ${response.status} ${text}`)
+                  } else {
+                    log.debug?.(`[${account.accountId}] Posted event: ${event.event_type} ${event.agent_label}`)
+                  }
+                } catch (err) {
+                  log.error?.(`[${account.accountId}] Event post error: ${String(err)}`)
+                }
               }
-            })
+            )
           }
         }
         else if (data.type === "status_stopped") {
